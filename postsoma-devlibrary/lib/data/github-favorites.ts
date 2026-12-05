@@ -86,6 +86,138 @@ export function createGitHubFavoriteId(rawUrl: string): string {
     .slice(0, 16);
 }
 
+function validateUniqueField(
+  value: unknown,
+  seen: Set<string>,
+  prefix: string,
+  field: string,
+  errors: string[],
+  invalidMessage: string,
+  isValid: (v: string) => boolean = () => true,
+) {
+  if (!isNonEmptyString(value) || !isValid(value)) {
+    errors.push(`${prefix}.${field} ${invalidMessage}`);
+  } else if (seen.has(value)) {
+    errors.push(`${prefix}.${field} duplicates ${value}`);
+  } else {
+    seen.add(value);
+  }
+}
+
+function validateOptionalTimestampSource(
+  sourceValue: unknown,
+  timestampValue: unknown,
+  allowedSources: Set<string>,
+  prefix: string,
+  sourceField: string,
+  timestampField: string,
+  errors: string[],
+) {
+  if (sourceValue !== undefined && !allowedSources.has(String(sourceValue))) {
+    errors.push(`${prefix}.${sourceField} is invalid`);
+  }
+  if (sourceValue !== undefined && timestampValue === null) {
+    errors.push(`${prefix}.${timestampField} is required when ${sourceField} is set`);
+  }
+}
+
+function validateFavoriteEditorial(
+  editorial: unknown,
+  prefix: string,
+  errors: string[],
+) {
+  if (!editorial || typeof editorial !== "object") {
+    errors.push(`${prefix}.editorial is required`);
+    return;
+  }
+  const ed = editorial as GitHubFavorite["editorial"];
+  for (const key of ["topic", "resourceType", "quality"] as const) {
+    if (!isNonEmptyString(ed[key])) {
+      errors.push(`${prefix}.editorial.${key} is required`);
+    }
+  }
+  if (typeof ed.fullSummary !== "string") {
+    errors.push(`${prefix}.editorial.fullSummary must be a string`);
+  }
+  if (ed.detailSummary !== undefined && typeof ed.detailSummary !== "string") {
+    errors.push(`${prefix}.editorial.detailSummary must be a string`);
+  }
+}
+
+function validateFavoriteRecord(
+  record: GitHubFavorite,
+  index: number,
+  ids: Set<string>,
+  urls: Set<string>,
+  errors: string[],
+) {
+  const prefix = `records[${index}]`;
+  if (!record || typeof record !== "object") {
+    errors.push(`${prefix} must be an object`);
+    return;
+  }
+
+  validateUniqueField(record.id, ids, prefix, "id", errors, "is required");
+  validateUniqueField(
+    record.githubUrl,
+    urls,
+    prefix,
+    "githubUrl",
+    errors,
+    "must identify a GitHub repository",
+    (url) => Boolean(parseGitHubRepositoryUrl(url)),
+  );
+
+  for (const key of ["title", "shortSummary", "personalNote", "whySaved"] as const) {
+    if (typeof record[key] !== "string") {
+      errors.push(`${prefix}.${key} must be a string`);
+    }
+  }
+
+  validateOptionalTimestampSource(
+    record.discoveredAtSource,
+    record.discoveredAt,
+    DISCOVERED_AT_SOURCES,
+    prefix,
+    "discoveredAtSource",
+    "discoveredAt",
+    errors,
+  );
+  validateOptionalTimestampSource(
+    record.lastReviewedAtSource,
+    record.lastReviewedAt,
+    LAST_REVIEWED_AT_SOURCES,
+    prefix,
+    "lastReviewedAtSource",
+    "lastReviewedAt",
+    errors,
+  );
+
+  if (!isStringArray(record.capabilities)) {
+    errors.push(`${prefix}.capabilities must contain non-empty strings`);
+  }
+  if (!isStringArray(record.techStack)) {
+    errors.push(`${prefix}.techStack must contain non-empty strings`);
+  }
+  if (!HEALTH_VALUES.has(record.health)) {
+    errors.push(`${prefix}.health is invalid`);
+  }
+
+  for (const key of ["discoveredAt", "lastReviewedAt", "lastCheckedAt", "lastPushedAt"] as const) {
+    if (!isNullableIsoDate(record[key])) {
+      errors.push(`${prefix}.${key} must be an ISO date or null`);
+    }
+  }
+
+  for (const key of ["githubArchived", "githubDisabled"] as const) {
+    if (record[key] !== null && typeof record[key] !== "boolean") {
+      errors.push(`${prefix}.${key} must be boolean or null`);
+    }
+  }
+
+  validateFavoriteEditorial(record.editorial, prefix, errors);
+}
+
 export function validateGitHubFavoritesCollection(
   value: unknown,
 ): string[] {
@@ -111,130 +243,9 @@ export function validateGitHubFavoritesCollection(
 
   const ids = new Set<string>();
   const urls = new Set<string>();
-
-  collection.records.forEach((record, index) => {
-    const prefix = `records[${index}]`;
-    if (!record || typeof record !== "object") {
-      errors.push(`${prefix} must be an object`);
-      return;
-    }
-
-    if (!isNonEmptyString(record.id)) {
-      errors.push(`${prefix}.id is required`);
-    } else if (ids.has(record.id)) {
-      errors.push(`${prefix}.id duplicates ${record.id}`);
-    } else {
-      ids.add(record.id);
-    }
-
-    if (
-      !isNonEmptyString(record.githubUrl) ||
-      !parseGitHubRepositoryUrl(record.githubUrl)
-    ) {
-      errors.push(`${prefix}.githubUrl must identify a GitHub repository`);
-    } else if (urls.has(record.githubUrl)) {
-      errors.push(`${prefix}.githubUrl duplicates ${record.githubUrl}`);
-    } else {
-      urls.add(record.githubUrl);
-    }
-
-    for (const key of [
-      "title",
-      "shortSummary",
-      "personalNote",
-      "whySaved",
-    ] as const) {
-      if (typeof record[key] !== "string") {
-        errors.push(`${prefix}.${key} must be a string`);
-      }
-    }
-
-    if (
-      record.discoveredAtSource !== undefined &&
-      !DISCOVERED_AT_SOURCES.has(record.discoveredAtSource)
-    ) {
-      errors.push(`${prefix}.discoveredAtSource is invalid`);
-    }
-    if (
-      record.discoveredAtSource !== undefined &&
-      record.discoveredAt === null
-    ) {
-      errors.push(
-        `${prefix}.discoveredAt is required when discoveredAtSource is set`,
-      );
-    }
-    if (
-      record.lastReviewedAtSource !== undefined &&
-      !LAST_REVIEWED_AT_SOURCES.has(record.lastReviewedAtSource)
-    ) {
-      errors.push(`${prefix}.lastReviewedAtSource is invalid`);
-    }
-    if (
-      record.lastReviewedAtSource !== undefined &&
-      record.lastReviewedAt === null
-    ) {
-      errors.push(
-        `${prefix}.lastReviewedAt is required when lastReviewedAtSource is set`,
-      );
-    }
-
-    if (!isStringArray(record.capabilities)) {
-      errors.push(`${prefix}.capabilities must contain non-empty strings`);
-    }
-    if (!isStringArray(record.techStack)) {
-      errors.push(`${prefix}.techStack must contain non-empty strings`);
-    }
-    if (!HEALTH_VALUES.has(record.health)) {
-      errors.push(`${prefix}.health is invalid`);
-    }
-
-    for (const key of [
-      "discoveredAt",
-      "lastReviewedAt",
-      "lastCheckedAt",
-      "lastPushedAt",
-    ] as const) {
-      if (!isNullableIsoDate(record[key])) {
-        errors.push(`${prefix}.${key} must be an ISO date or null`);
-      }
-    }
-
-    if (
-      record.githubArchived !== null &&
-      typeof record.githubArchived !== "boolean"
-    ) {
-      errors.push(`${prefix}.githubArchived must be boolean or null`);
-    }
-    if (
-      record.githubDisabled !== null &&
-      typeof record.githubDisabled !== "boolean"
-    ) {
-      errors.push(`${prefix}.githubDisabled must be boolean or null`);
-    }
-
-    if (!record.editorial || typeof record.editorial !== "object") {
-      errors.push(`${prefix}.editorial is required`);
-    } else {
-      if (!isNonEmptyString(record.editorial.topic)) {
-        errors.push(`${prefix}.editorial.topic is required`);
-      }
-      if (!isNonEmptyString(record.editorial.resourceType)) {
-        errors.push(`${prefix}.editorial.resourceType is required`);
-      }
-      if (!isNonEmptyString(record.editorial.quality)) {
-        errors.push(`${prefix}.editorial.quality is required`);
-      }
-      if (typeof record.editorial.fullSummary !== "string") {
-        errors.push(`${prefix}.editorial.fullSummary must be a string`);
-      }
-      if (
-        record.editorial.detailSummary !== undefined &&
-        typeof record.editorial.detailSummary !== "string"
-      ) {
-        errors.push(`${prefix}.editorial.detailSummary must be a string`);
-      }
-    }
-  });
+  collection.records.forEach((record, index) =>
+    validateFavoriteRecord(record, index, ids, urls, errors),
+  );
 
   return errors;
 }

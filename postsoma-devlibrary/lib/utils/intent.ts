@@ -70,6 +70,42 @@ export const INTENT_DEFINITIONS: Record<IntentKey, IntentMeta> = {
   },
 };
 
+type ResourceIntentBucket = "read" | "build" | "practice" | "reference";
+
+const TYPE_INTENT_MAP: Record<string, ResourceIntentBucket> = {
+  book: "read",
+  tutorial: "read",
+  course: "read",
+  article: "read",
+  interactive: "practice",
+  documentation: "reference",
+  cheat_sheet: "reference",
+  collection: "reference",
+  app: "build",
+  library: "build",
+  framework: "build",
+  cli: "build",
+  extension: "build",
+};
+
+const COLLECTION_INTENT_MAP: Record<string, ResourceIntentBucket> = {
+  books: "read",
+  courses: "read",
+  podcasts: "read",
+  cheat_sheets: "reference",
+  github: "build",
+};
+
+const HANDS_ON_TAG_KEYWORDS = ["playground", "sandbox", "exercise", "practice", "compiler"];
+
+function hasHandsOnTag(tags?: string[]): boolean {
+  if (!tags?.length) return false;
+  return tags.some((tag) => {
+    const lower = tag.toLowerCase();
+    return HANDS_ON_TAG_KEYWORDS.some((kw) => lower.includes(kw));
+  });
+}
+
 /**
  * 意图轴映射规则 (Phase 2):
  * 1. 优先级：type 精确匹配优先，URL / collection 启发式兜底，避免同一资源落入两个意图。
@@ -83,90 +119,25 @@ export function getResourceIntent(r: {
   collection?: string;
   tags?: string[];
   url?: string;
-}): "read" | "build" | "practice" | "reference" | null {
-  // ─── 优先级 1: type 字段精确匹配 ──────────────────────────────────
-  if (
-    r.type === "book" ||
-    r.type === "tutorial" ||
-    r.type === "course" ||
-    r.type === "article"
-  ) {
-    return "read";
-  }
-
-  if (r.type === "interactive") {
-    return "practice";
-  }
-
-  if (r.type === "documentation" || r.type === "cheat_sheet") {
-    return "reference";
-  }
-
-  // extension / app / library / framework / cli -> BUILD
-  if (
-    r.type === "app" ||
-    r.type === "library" ||
-    r.type === "framework" ||
-    r.type === "cli" ||
-    r.type === "extension"
-  ) {
-    return "build";
-  }
-
-  // collection -> REFERENCE
-  if (r.type === "collection") {
-    return "reference";
-  }
-
-  // ─── 优先级 2: URL / collection / tags 启发式兜底 ─────────────────
-  const hasHandsOnTag =
-    r.tags?.some((t) => {
-      const tl = t.toLowerCase();
-      return (
-        tl.includes("playground") ||
-        tl.includes("sandbox") ||
-        tl.includes("exercise") ||
-        tl.includes("practice") ||
-        tl.includes("compiler")
-      );
-    }) || false;
+}): ResourceIntentBucket | null {
+  const byType = TYPE_INTENT_MAP[r.type];
+  if (byType) return byType;
 
   if (
     r.collection === "interactive" ||
-    hasHandsOnTag ||
-    r.collection === "problem_sets"
+    r.collection === "problem_sets" ||
+    hasHandsOnTag(r.tags)
   ) {
     return "practice";
   }
 
-  if (
-    r.collection === "books" ||
-    r.collection === "courses" ||
-    r.collection === "podcasts"
-  ) {
-    return "read";
+  if (r.collection && COLLECTION_INTENT_MAP[r.collection]) {
+    return COLLECTION_INTENT_MAP[r.collection];
   }
 
-  if (r.collection === "cheat_sheets") {
-    return "reference";
-  }
-
-  if (r.collection === "github" || (r.url && r.url.includes("github.com/"))) {
+  if (r.url && (r.url.includes("github.com/") || r.url.includes("chrome.google.com/webstore"))) {
     return "build";
   }
 
-  // ─── Fallback 规则 ──────────────────────────────────────────────
-  if (
-    r.type === "extension" ||
-    (r.url && r.url.includes("chrome.google.com/webstore"))
-  ) {
-    return "build";
-  }
-
-  if (r.collection) {
-    return "reference";
-  }
-
-  // ─── 优先级 3: 无法映射的仅保留搜索可达，不进意图导览 ─────────────
-  return null;
+  return r.collection ? "reference" : null;
 }

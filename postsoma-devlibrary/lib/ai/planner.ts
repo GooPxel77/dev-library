@@ -57,24 +57,24 @@ const DIFFICULTIES = new Set<string>(["all", "beginner", "intermediate", "advanc
 const LANGUAGES = new Set<string>(["all", "en", "zh"]);
 const FORMATS = new Set<string>(["all", "book", "course", "tutorial", "documentation", "interactive"]);
 
+const isNonEmptyString = (v: unknown): v is string =>
+  typeof v === "string" && v.trim().length > 0;
+
+const isNonEmptyText = (v: unknown, max: number): v is string =>
+  isNonEmptyString(v) && v.length <= max;
+
+const isStringInSet = (v: unknown, allowed: Set<string>): v is string =>
+  typeof v === "string" && allowed.has(v);
+
 export function parsePlannerCriteria(data: unknown): PlannerCriteria | null {
   if (!data || typeof data !== "object") return null;
   const obj = data as Record<string, unknown>;
-  const isNonEmptyText = (v: unknown, max: number): v is string =>
-    typeof v === "string" && v.trim().length > 0 && v.length <= max;
 
-  if (
-    !isNonEmptyText(obj.goal, 500) ||
-    (obj.includeProjects !== undefined && typeof obj.includeProjects !== "boolean") ||
-    typeof obj.difficulty !== "string" ||
-    !DIFFICULTIES.has(obj.difficulty) ||
-    typeof obj.language !== "string" ||
-    !LANGUAGES.has(obj.language) ||
-    typeof obj.format !== "string" ||
-    !FORMATS.has(obj.format)
-  ) {
-    return null;
-  }
+  if (!isNonEmptyText(obj.goal, 500)) return null;
+  if (obj.includeProjects !== undefined && typeof obj.includeProjects !== "boolean") return null;
+  if (!isStringInSet(obj.difficulty, DIFFICULTIES)) return null;
+  if (!isStringInSet(obj.language, LANGUAGES)) return null;
+  if (!isStringInSet(obj.format, FORMATS)) return null;
 
   return {
     goal: obj.goal.trim(),
@@ -87,12 +87,14 @@ export function parsePlannerCriteria(data: unknown): PlannerCriteria | null {
 
 export function getProviderConfig(env: NodeJS.ProcessEnv = process.env): ProviderConfig | null {
   const rawUrl = env.AI_API_URL?.trim();
-  const url = rawUrl && URL.canParse(rawUrl) ? new URL(rawUrl) : null;
+  if (!rawUrl || !URL.canParse(rawUrl)) return null;
+  const url = new URL(rawUrl);
+  if (url.protocol !== "https:" || url.username || url.password) return null;
+
   const key = env.AI_API_KEY?.trim();
   const model = env.AI_MODEL?.trim();
-  if (!url || url.protocol !== "https:" || url.username || url.password || !key || !model) {
-    return null;
-  }
+  if (!key || !model) return null;
+
   if (/\/v\d+\/?$/.test(url.pathname)) {
     url.pathname = url.pathname.replace(/\/$/, "") + "/chat/completions";
   }
@@ -319,6 +321,94 @@ function normalizeTerms(terms: unknown): string[] {
   );
 }
 
+function toMaterialCandidate(row: PlannerCatalogRow) {
+  const domain = hostOf(row.url);
+  return {
+    id: row.id,
+    title: row.title,
+    type: row.type,
+    language: row.language,
+    category: row.subcategory || row.category,
+    difficulty: row.difficulty || null,
+    ...(domain ? { domain } : {}),
+    tags: row.tags?.slice(0, 8),
+    description: (row.summary || row.cardSummary || row.editorNote || "").slice(0, 240),
+  };
+}
+
+function toProjectCandidate(row: PlannerCatalogRow) {
+  const project = row.project!;
+  return {
+    id: row.id,
+    title: project.title,
+    language: row.language,
+    capabilities: project.capabilities.slice(0, 12),
+    stack: project.stack.slice(0, 12),
+    ...(project.whySaved ? { whySaved: project.whySaved.slice(0, 240) } : {}),
+    ...(project.bestFor?.length ? { bestFor: project.bestFor.slice(0, 3) } : {}),
+    description: project.summary.slice(0, 750),
+  };
+}
+
+function parseRecommendations(
+  picks: Array<{ id?: unknown; reason?: unknown; fit?: unknown }>,
+  materialHits: RankedHit<PlannerCatalogRow>[],
+): PlannerRecommendationItem[] {
+  const remaining = new Map(materialHits.map(({ row }) => [row.id, row]));
+  return picks.map(({ id, reason, fit }) => {
+    const validFit = fit === "direct" || fit === "related";
+    if (typeof id !== "string" || !validFit || !isNonEmptyString(reason)) {
+      throw new Error("Invalid catalog reference");
+    }
+    const row = remaining.get(id);
+    if (!row) throw new Error("Invalid catalog reference");
+    remaining.delete(id);
+    const domain = hostOf(row.url);
+    return {
+      id,
+      title: row.title,
+      reason,
+      fit,
+      ...(row.url ? { url: row.url } : {}),
+      ...(domain ? { domain } : {}),
+      ...(row.type ? { type: row.type } : {}),
+      ...(row.language ? { language: row.language } : {}),
+    };
+  });
+}
+
+function parseSelectedProjects(
+  rawProjects: unknown,
+  projectHits: RankedHit<PlannerCatalogRow>[],
+): PlannerProjectItem[] {
+  const selectedProjects = rawProjects ?? [];
+  if (!Array.isArray(selectedProjects) || selectedProjects.length > 2) {
+    throw new Error("Invalid project selection");
+  }
+  const projectMap = new Map(projectHits.map(({ row }) => [row.id, row.project!]));
+  return selectedProjects.map(({ id, use, reason, step }) => {
+    const validUse = use === "learn" || use === "apply";
+    if (typeof id !== "string" || !validUse || !isNonEmptyString(reason) || !isNonEmptyString(step)) {
+      throw new Error("Invalid project reference");
+    }
+    const project = projectMap.get(id);
+    if (!project) throw new Error("Invalid project reference");
+    projectMap.delete(id);
+    return { id, title: project.title, url: project.url, use, reason, step };
+  });
+}
+
+function replaceIdsWithTitles(
+  plan: string,
+  items: Array<{ id: string; title: string }>,
+): string {
+  let updated = plan;
+  for (const { id, title } of items) {
+    updated = updated.replaceAll(id, () => title);
+  }
+  return updated;
+}
+
 export async function generatePlannerRecommendation(
   provider: ProviderConfig,
   criteria: PlannerCriteria,
@@ -361,35 +451,8 @@ export async function generatePlannerRecommendation(
 
   const projectHits = rankedProjects.slice(0, 18);
   const materialHits = rankedMaterials.slice(0, 60 - projectHits.length);
-
-  const candidates = materialHits.map(({ row }) => {
-    const domain = hostOf(row.url);
-    return {
-      id: row.id,
-      title: row.title,
-      type: row.type,
-      language: row.language,
-      category: row.subcategory || row.category,
-      difficulty: row.difficulty || null,
-      ...(domain ? { domain } : {}),
-      tags: row.tags?.slice(0, 8),
-      description: (row.summary || row.cardSummary || row.editorNote || "").slice(0, 240),
-    };
-  });
-
-  const projectCandidates = projectHits.map(({ row }) => {
-    const project = row.project!;
-    return {
-      id: row.id,
-      title: project.title,
-      language: row.language,
-      capabilities: project.capabilities.slice(0, 12),
-      stack: project.stack.slice(0, 12),
-      ...(project.whySaved ? { whySaved: project.whySaved.slice(0, 240) } : {}),
-      ...(project.bestFor?.length ? { bestFor: project.bestFor.slice(0, 3) } : {}),
-      description: project.summary.slice(0, 750),
-    };
-  });
+  const candidates = materialHits.map(({ row }) => toMaterialCandidate(row));
+  const projectCandidates = projectHits.map(({ row }) => toProjectCandidate(row));
 
   const answer = await askModel<{
     picks?: Array<{ id?: unknown; reason?: unknown; fit?: unknown }>;
@@ -404,62 +467,13 @@ export async function generatePlannerRecommendation(
     deadlineMs,
   );
 
-  if (
-    !Array.isArray(answer.picks) ||
-    answer.picks.length > 3 ||
-    typeof answer.plan !== "string" ||
-    !answer.plan.trim()
-  ) {
+  if (!Array.isArray(answer.picks) || answer.picks.length > 3 || !isNonEmptyString(answer.plan)) {
     throw new Error("Invalid recommendation");
   }
 
-  const remaining = new Map(materialHits.map(({ row }) => [row.id, row]));
-  const recommendations: PlannerRecommendationItem[] = answer.picks.map(({ id, reason, fit }) => {
-    if (typeof id !== "string" || (fit !== "direct" && fit !== "related") || typeof reason !== "string" || !reason.trim()) {
-      throw new Error("Invalid catalog reference");
-    }
-    const row = remaining.get(id);
-    if (!row) throw new Error("Invalid catalog reference");
-    remaining.delete(id);
-    const domain = hostOf(row.url);
-    return {
-      id,
-      title: row.title,
-      reason,
-      fit,
-      ...(row.url ? { url: row.url } : {}),
-      ...(domain ? { domain } : {}),
-      ...(row.type ? { type: row.type } : {}),
-      ...(row.language ? { language: row.language } : {}),
-    };
-  });
-
-  const selectedProjects = answer.projects ?? [];
-  if (!Array.isArray(selectedProjects) || selectedProjects.length > 2) {
-    throw new Error("Invalid project selection");
-  }
-  const projectMap = new Map(projectHits.map(({ row }) => [row.id, row.project!]));
-  const projects: PlannerProjectItem[] = selectedProjects.map(({ id, use, reason, step }) => {
-    if (
-      typeof id !== "string" ||
-      (use !== "learn" && use !== "apply") ||
-      typeof reason !== "string" ||
-      !reason.trim() ||
-      typeof step !== "string" ||
-      !step.trim()
-    ) {
-      throw new Error("Invalid project reference");
-    }
-    const project = projectMap.get(id);
-    if (!project) throw new Error("Invalid project reference");
-    projectMap.delete(id);
-    return { id, title: project.title, url: project.url, use, reason, step };
-  });
-
-  let plan = answer.plan;
-  for (const { id, title } of [...recommendations, ...projects]) {
-    plan = plan.replaceAll(id, () => title);
-  }
+  const recommendations = parseRecommendations(answer.picks, materialHits);
+  const projects = parseSelectedProjects(answer.projects, projectHits);
+  const plan = replaceIdsWithTitles(answer.plan, [...recommendations, ...projects]);
 
   return {
     recommendations,

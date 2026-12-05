@@ -44,51 +44,156 @@ function buildCategories(resources: Resource[]) {
     }));
 }
 
+async function loadMarkdownResources(updatedAt: string): Promise<Resource[]> {
+  const perFileResults = await Promise.all(
+    PIPELINE_CONFIG.inputFiles.map(async (fileConfig) => {
+      console.log(`📖 Reading ${fileConfig.path} (${fileConfig.collection} - ${fileConfig.language})...`);
+      try {
+        const markdown = await readSourceFile(fileConfig.path);
+        const resources = parseMarkdownResources({
+          markdown,
+          language: fileConfig.language,
+          collection: fileConfig.collection,
+          sourcePath: fileConfig.path,
+          updatedAt,
+        });
+        console.log(`   → ${resources.length} resources parsed`);
+        return resources;
+      } catch (err) {
+        console.error(`   ✗ Failed to read ${fileConfig.path}:`, err);
+        return [] as Resource[];
+      }
+    }),
+  );
+  return perFileResults.flat();
+}
+
+async function loadGithubFavoritesResources(): Promise<{
+  githubFavorites: GitHubFavoritesCollection;
+  githubResources: Resource[];
+}> {
+  console.log(`\n📂 Loading independent GitHub favorites collection...`);
+  try {
+    const collectionPath = path.join(APP_DIR, PIPELINE_CONFIG.githubFavoritesFile);
+    const githubFavorites = await loadGitHubFavoritesCollection(collectionPath);
+    const githubResources = githubFavorites.records.map((favorite) =>
+      githubFavoriteToResource(favorite, githubFavorites.migratedAt),
+    );
+    console.log(`   → ${githubResources.length} GitHub favorites loaded`);
+    return { githubFavorites, githubResources };
+  } catch (err) {
+    console.error("❌ Failed to load GitHub favorites collection:", err);
+    throw err;
+  }
+}
+
+async function applyDifficultyOverlay(valid: Resource[]) {
+  const difficultyOverlayPath = path.join(PIPELINE_CONFIG.sourceDir, "data/overlays/difficulty.json");
+  const difficultyCount = { beginner: 0, intermediate: 0, advanced: 0, unrated: 0 };
+
+  try {
+    const overlayRaw = await fs.readFile(difficultyOverlayPath, "utf8");
+    const overlayData = JSON.parse(overlayRaw);
+    if (!overlayData?.resources) return difficultyCount;
+
+    console.log(`\n🏷️ Applying difficulty overlay from ${difficultyOverlayPath}...`);
+    for (const resource of valid) {
+      const diff = overlayData.resources[resource.id] as Difficulty | undefined;
+      if (diff === "beginner" || diff === "intermediate" || diff === "advanced") {
+        resource.difficulty = diff;
+        difficultyCount[diff]++;
+      } else {
+        if (diff) resource.difficulty = diff;
+        difficultyCount.unrated++;
+      }
+    }
+    console.log(
+      `   ✓ Mapped difficulty: beginner=${difficultyCount.beginner}, intermediate=${difficultyCount.intermediate}, advanced=${difficultyCount.advanced}, unrated=${difficultyCount.unrated}`,
+    );
+    return difficultyCount;
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`⚠️ Warning: Failed to load difficulty overlay (it might not exist yet):`, message);
+    difficultyCount.unrated = valid.length;
+    return difficultyCount;
+  }
+}
+
+function validatePathReferences(pathObj: LearningPath, resourceIdsSet: Set<string>) {
+  for (const step of pathObj.steps || []) {
+    for (const rid of step.resourceIds || []) {
+      if (!resourceIdsSet.has(rid)) {
+        const errorMsg = `❌ Reference Integrity Error: Learning path '${pathObj.id}' references resource '${rid}' in step '${step.id}' but it does not exist in the compiled resources!`;
+        console.error(errorMsg);
+        throw new Error(errorMsg);
+      }
+    }
+  }
+}
+
+async function compileLearningPaths(resourceIdsSet: Set<string>): Promise<LearningPath[]> {
+  console.log(`\n🛣️ Compiling learning paths...`);
+  const pathsDir = path.join(PIPELINE_CONFIG.sourceDir, "data/paths");
+
+  try {
+    const files = (await fs.readdir(pathsDir)).filter((file) => file.endsWith(".json"));
+    const compiledPaths = await Promise.all(
+      files.map(async (file) => {
+        const content = await fs.readFile(path.join(pathsDir, file), "utf8");
+        const pathObj = JSON.parse(content) as LearningPath;
+        validatePathReferences(pathObj, resourceIdsSet);
+        console.log(`   ✓ Path '${pathObj.id}' compiled successfully with ${pathObj.steps?.length || 0} steps.`);
+        return pathObj;
+      }),
+    );
+    return compiledPaths;
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("❌ Failed compiling learning paths:", message);
+    throw err;
+  }
+}
+
+async function compileWeeklyPicks(
+  resourceIdsSet: Set<string>,
+  compiledPaths: LearningPath[],
+): Promise<WeeklyPick> {
+  console.log(`\n📅 Compiling weekly picks...`);
+  const weeklyPickPath = path.join(PIPELINE_CONFIG.sourceDir, "data/picks/weekly.json");
+
+  try {
+    const content = await fs.readFile(weeklyPickPath, "utf8");
+    const weeklyPickObj = JSON.parse(content) as WeeklyPick;
+    for (const item of weeklyPickObj.items || []) {
+      if (item.resourceId && !resourceIdsSet.has(item.resourceId)) {
+        const errorMsg = `❌ Reference Integrity Error: Weekly pick references resource '${item.resourceId}' but it does not exist in the compiled resources!`;
+        console.error(errorMsg);
+        throw new Error(errorMsg);
+      }
+      if (item.pathId && !compiledPaths.some((p) => p.id === item.pathId)) {
+        const errorMsg = `❌ Reference Integrity Error: Weekly pick references path '${item.pathId}' but it was not compiled!`;
+        console.error(errorMsg);
+        throw new Error(errorMsg);
+      }
+    }
+    console.log(`   ✓ Weekly picks for '${weeklyPickObj.weekOf}' compiled successfully.`);
+    return weeklyPickObj;
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error("❌ Failed compiling weekly picks:", message);
+    throw err;
+  }
+}
+
 async function main() {
   console.log("🔄 PostSoma DevLibrary — Content Pipeline");
   console.log("━".repeat(50));
 
   const updatedAt = new Date().toISOString();
-  const parsed: Resource[] = [];
-  let totalRead = 0;
-
-  for (const fileConfig of PIPELINE_CONFIG.inputFiles) {
-    console.log(`📖 Reading ${fileConfig.path} (${fileConfig.collection} - ${fileConfig.language})...`);
-    try {
-      const markdown = await readSourceFile(fileConfig.path);
-      const resources = parseMarkdownResources({
-        markdown,
-        language: fileConfig.language,
-        collection: fileConfig.collection,
-        sourcePath: fileConfig.path,
-        updatedAt,
-      });
-      console.log(`   → ${resources.length} resources parsed`);
-      totalRead += resources.length;
-      parsed.push(...resources);
-    } catch (err) {
-      console.error(`   ✗ Failed to read ${fileConfig.path}:`, err);
-    }
-  }
-
-  let githubFavorites!: GitHubFavoritesCollection;
-  console.log(`\n📂 Loading independent GitHub favorites collection...`);
-  try {
-    const collectionPath = path.join(
-      APP_DIR,
-      PIPELINE_CONFIG.githubFavoritesFile,
-    );
-    githubFavorites = await loadGitHubFavoritesCollection(collectionPath);
-    const githubResources = githubFavorites.records.map((favorite) =>
-      githubFavoriteToResource(favorite, githubFavorites.migratedAt),
-    );
-    totalRead += githubResources.length;
-    parsed.push(...githubResources);
-    console.log(`   → ${githubResources.length} GitHub favorites loaded`);
-  } catch (err) {
-    console.error("❌ Failed to load GitHub favorites collection:", err);
-    throw err;
-  }
+  const markdownResources = await loadMarkdownResources(updatedAt);
+  const { githubFavorites, githubResources } = await loadGithubFavoritesResources();
+  const parsed = [...markdownResources, ...githubResources];
+  const totalRead = parsed.length;
 
   console.log(`\n📊 Pipeline stages:`);
   console.log(`   Raw parsed:     ${totalRead}`);
@@ -107,140 +212,21 @@ async function main() {
     `   After validate: ${valid.length} valid, ${invalid.length} invalid`,
   );
 
-  // Load and apply difficulty overlay
-  const difficultyOverlayPath = path.join(PIPELINE_CONFIG.sourceDir, "data/overlays/difficulty.json");
-  const difficultyCount = { beginner: 0, intermediate: 0, advanced: 0, unrated: 0 };
-  
-  try {
-    const overlayRaw = await fs.readFile(difficultyOverlayPath, "utf8");
-    const overlayData = JSON.parse(overlayRaw);
-    if (overlayData && overlayData.resources) {
-      console.log(`\n🏷️ Applying difficulty overlay from ${difficultyOverlayPath}...`);
-      for (const resource of valid) {
-        const diff = overlayData.resources[resource.id] as Difficulty | undefined;
-        if (diff) {
-          resource.difficulty = diff;
-          if (diff === "beginner" || diff === "intermediate" || diff === "advanced") {
-            difficultyCount[diff]++;
-          }
-        } else {
-          difficultyCount.unrated++;
-        }
-      }
-      console.log(`   ✓ Mapped difficulty: beginner=${difficultyCount.beginner}, intermediate=${difficultyCount.intermediate}, advanced=${difficultyCount.advanced}, unrated=${difficultyCount.unrated}`);
-    }
-  } catch (err: any) {
-    console.warn(`⚠️ Warning: Failed to load difficulty overlay (it might not exist yet):`, err.message);
-    difficultyCount.unrated = valid.length;
-  }
-
-  // Load, validate and compile learning paths
-  console.log(`\n🛣️ Compiling learning paths...`);
-  const pathsDir = path.join(PIPELINE_CONFIG.sourceDir, "data/paths");
-  const compiledPaths: LearningPath[] = [];
+  const difficultyCount = await applyDifficultyOverlay(valid);
   const resourceIdsSet = new Set(valid.map((r) => r.id));
-
-  try {
-    const pathFiles = await fs.readdir(pathsDir);
-    for (const file of pathFiles) {
-      if (!file.endsWith(".json")) continue;
-      const fullPath = path.join(pathsDir, file);
-      const content = await fs.readFile(fullPath, "utf8");
-      const pathObj = JSON.parse(content) as LearningPath;
-      
-      // Reference integrity check
-      for (const step of pathObj.steps || []) {
-        for (const rid of step.resourceIds || []) {
-          if (!resourceIdsSet.has(rid)) {
-            const errorMsg = `❌ Reference Integrity Error: Learning path '${pathObj.id}' references resource '${rid}' in step '${step.id}' but it does not exist in the compiled resources!`;
-            console.error(errorMsg);
-            throw new Error(errorMsg);
-          }
-        }
-      }
-      compiledPaths.push(pathObj);
-      console.log(`   ✓ Path '${pathObj.id}' compiled successfully with ${pathObj.steps?.length || 0} steps.`);
-    }
-  } catch (err: any) {
-    console.error("❌ Failed compiling learning paths:", err.message);
-    throw err;
-  }
-
-  // Load, validate and compile weekly picks
-  console.log(`\n📅 Compiling weekly picks...`);
-  const weeklyPickPath = path.join(PIPELINE_CONFIG.sourceDir, "data/picks/weekly.json");
-  let weeklyPickObj: WeeklyPick | null = null;
-
-  try {
-    const content = await fs.readFile(weeklyPickPath, "utf8");
-    weeklyPickObj = JSON.parse(content) as WeeklyPick;
-    
-    // Reference integrity check
-    for (const item of weeklyPickObj.items || []) {
-      if (item.resourceId && !resourceIdsSet.has(item.resourceId)) {
-        const errorMsg = `❌ Reference Integrity Error: Weekly pick references resource '${item.resourceId}' but it does not exist in the compiled resources!`;
-        console.error(errorMsg);
-        throw new Error(errorMsg);
-      }
-      if (item.pathId && !compiledPaths.some((p) => p.id === item.pathId)) {
-        const errorMsg = `❌ Reference Integrity Error: Weekly pick references path '${item.pathId}' but it was not compiled!`;
-        console.error(errorMsg);
-        throw new Error(errorMsg);
-      }
-    }
-    console.log(`   ✓ Weekly picks for '${weeklyPickObj.weekOf}' compiled successfully.`);
-  } catch (err: any) {
-    console.error("❌ Failed compiling weekly picks:", err.message);
-    throw err;
-  }
+  const compiledPaths = await compileLearningPaths(resourceIdsSet);
+  const weeklyPickObj = await compileWeeklyPicks(resourceIdsSet, compiledPaths);
 
   const zh = valid.filter((r) => r.language === "zh");
   const en = valid.filter((r) => r.language === "en");
   const categories = buildCategories(valid);
-  const topCategories = [...categories]
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 10);
-
-  console.log(`\n💾 Writing output files...`);
-
-  await writeJson(PIPELINE_CONFIG.outputFiles.all, valid);
-  console.log(`   ✓ resources.json (${valid.length} total)`);
-
-  await writeJson(PIPELINE_CONFIG.outputFiles.zh, zh);
-  console.log(`   ✓ resources.zh.json (${zh.length} Chinese)`);
-
-  await writeJson(PIPELINE_CONFIG.outputFiles.en, en);
-  console.log(`   ✓ resources.en.json (${en.length} English)`);
-
-  await writeJson(PIPELINE_CONFIG.outputFiles.categories, categories);
-  console.log(`   ✓ categories.json (${categories.length} categories)`);
-
+  const topCategories = [...categories].sort((a, b) => b.count - a.count).slice(0, 10);
   const collectionsData = [...new Set(valid.map((r) => r.collection))].map((c) => ({
     id: c,
     label: c.split("_").map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" "),
     count: valid.filter((r) => r.collection === c).length,
   }));
-  await writeJson(PIPELINE_CONFIG.outputFiles.collections, collectionsData);
-  console.log(`   ✓ collections.json (${collectionsData.length} collections)`);
-
   const toc = buildResourceToc(valid);
-  await writeJson(PIPELINE_CONFIG.outputFiles.toc, toc);
-  console.log(`   ✓ toc.json (${Object.keys(toc).length} collections in TOC)`);
-
-  // Write paths and weekly picks output
-  await writeJson(PIPELINE_CONFIG.outputFiles.paths, compiledPaths);
-  console.log(`   ✓ paths.json (${compiledPaths.length} paths)`);
-
-  await writeJson(PIPELINE_CONFIG.outputFiles.weekly, weeklyPickObj);
-  console.log(`   ✓ weekly.json (weekly picks)`);
-
-  await writeJson(
-    PIPELINE_CONFIG.outputFiles.githubFavorites,
-    githubFavorites,
-  );
-  console.log(
-    `   ✓ github-favorites.json (${githubFavorites.records.length} favorites)`,
-  );
 
   const manifest = {
     generatedAt: updatedAt,
@@ -249,28 +235,42 @@ async function main() {
     valid: valid.length,
     invalid: invalid.length,
     duplicatesRemoved: beforeDedupe - deduped.length,
-    languages: {
-      zh: zh.length,
-      en: en.length,
-    },
-    collections: Object.fromEntries(
-      collectionsData.map((c) => [c.id, c.count])
-    ),
-    categories: Object.fromEntries(
-      categories.map((c) => [c.name, c.count]),
-    ),
+    languages: { zh: zh.length, en: en.length },
+    collections: Object.fromEntries(collectionsData.map((c) => [c.id, c.count])),
+    categories: Object.fromEntries(categories.map((c) => [c.name, c.count])),
     topCategories,
     difficulty: difficultyCount,
     paths: compiledPaths.length,
     weeklyPick: weeklyPickObj ? { weekOf: weeklyPickObj.weekOf } : null,
   };
-
-  await writeJson(PIPELINE_CONFIG.outputFiles.manifest, manifest);
-  console.log(`   ✓ manifest.json`);
-
   const llms = buildLlmsFiles(manifest, collectionsData);
-  await writeText("public/llms.txt", llms.summary);
-  await writeText("public/llms-full.txt", llms.full);
+
+  console.log(`\n💾 Writing output files...`);
+  await Promise.all([
+    writeJson(PIPELINE_CONFIG.outputFiles.all, valid),
+    writeJson(PIPELINE_CONFIG.outputFiles.zh, zh),
+    writeJson(PIPELINE_CONFIG.outputFiles.en, en),
+    writeJson(PIPELINE_CONFIG.outputFiles.categories, categories),
+    writeJson(PIPELINE_CONFIG.outputFiles.collections, collectionsData),
+    writeJson(PIPELINE_CONFIG.outputFiles.toc, toc),
+    writeJson(PIPELINE_CONFIG.outputFiles.paths, compiledPaths),
+    writeJson(PIPELINE_CONFIG.outputFiles.weekly, weeklyPickObj),
+    writeJson(PIPELINE_CONFIG.outputFiles.githubFavorites, githubFavorites),
+    writeJson(PIPELINE_CONFIG.outputFiles.manifest, manifest),
+    writeText("public/llms.txt", llms.summary),
+    writeText("public/llms-full.txt", llms.full),
+  ]);
+
+  console.log(`   ✓ resources.json (${valid.length} total)`);
+  console.log(`   ✓ resources.zh.json (${zh.length} Chinese)`);
+  console.log(`   ✓ resources.en.json (${en.length} English)`);
+  console.log(`   ✓ categories.json (${categories.length} categories)`);
+  console.log(`   ✓ collections.json (${collectionsData.length} collections)`);
+  console.log(`   ✓ toc.json (${Object.keys(toc).length} collections in TOC)`);
+  console.log(`   ✓ paths.json (${compiledPaths.length} paths)`);
+  console.log(`   ✓ weekly.json (weekly picks)`);
+  console.log(`   ✓ github-favorites.json (${githubFavorites.records.length} favorites)`);
+  console.log(`   ✓ manifest.json`);
   console.log(`   ✓ llms.txt and llms-full.txt (derived from manifest)`);
 
   console.log(`\n✅ Pipeline complete!`);

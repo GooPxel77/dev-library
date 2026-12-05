@@ -64,3 +64,6 @@ gruntdb.json
 .fusebox/
 .tern-port
 .vscode-test
+
+# repowise local cache
+.repowise/

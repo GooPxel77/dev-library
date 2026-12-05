@@ -58,45 +58,61 @@ function getOrBuildIndex(resources: Resource[]): MiniSearch<Resource> {
   return _index;
 }
 
+function filterSearchCandidates(
+  resources: Resource[],
+  input: Omit<SearchResourcesInput, "query" | "limit">,
+): Resource[] {
+  const { language = "all", collection, category, tocPath } = input;
+  let filtered = resources;
+
+  if (language !== "all") {
+    filtered = filtered.filter((r) => r.language === language);
+  }
+  if (collection && collection !== "all") {
+    filtered = filtered.filter((r) => r.collection === collection);
+  }
+  if (category && category !== "all") {
+    filtered = filtered.filter((r) => r.category === category);
+  }
+  if (tocPath && tocPath.length > 0) {
+    filtered = filtered.filter(
+      (r) => Boolean(r.tocPath) && tocPath.every((segment, i) => r.tocPath![i] === segment),
+    );
+  }
+
+  return filtered;
+}
+
+function collectUniqueResources(
+  matches: Array<{ id: string }>,
+  filteredById: Map<string, Resource>,
+  limit: number,
+): Resource[] {
+  const seen = new Set<string>();
+  const results: Resource[] = [];
+  for (const match of matches) {
+    if (seen.has(match.id)) continue;
+    const resource = filteredById.get(match.id);
+    if (!resource) continue;
+    seen.add(match.id);
+    results.push(resource);
+    if (results.length >= limit) break;
+  }
+  return results;
+}
+
 export function searchResources(
   resources: Resource[],
   input: SearchResourcesInput,
 ): Resource[] {
-  const { query, language = "all", collection, category, tocPath, limit = 200 } = input;
-
+  const { query, limit = 200 } = input;
   if (limit <= 0) return [];
-  let filtered = resources;
 
-  // Language filter
-  if (language !== "all") {
-    filtered = filtered.filter((r) => r.language === language);
-  }
-
-  // Collection filter
-  if (collection && collection !== "all") {
-    filtered = filtered.filter((r) => r.collection === collection);
-  }
-
-  // Category filter
-  if (category && category !== "all") {
-    filtered = filtered.filter((r) => r.category === category);
-  }
-
-  // TOC Path filter (prefix match)
-  if (tocPath && tocPath.length > 0) {
-    filtered = filtered.filter((r) => {
-      if (!r.tocPath) return false;
-      // All segments in the selected tocPath must match the resource's tocPath in order
-      return tocPath.every((segment, i) => r.tocPath![i] === segment);
-    });
-  }
-
-  // No query — return filtered list sorted by category then title
+  const filtered = filterSearchCandidates(resources, input);
   if (!query.trim()) {
     return filtered.slice(0, limit);
   }
 
-  // Full-text search on filtered set
   const index = getOrBuildIndex(resources);
   const filteredById = new Map(filtered.map((resource) => [resource.id, resource]));
   const searchOptions = { filter: (result: { id: string }) => filteredById.has(result.id) };
@@ -104,15 +120,6 @@ export function searchResources(
   const aliasMatches = getSearchAliases(query).flatMap((alias) =>
     index.search(alias, { ...searchOptions, combineWith: "AND" }),
   );
-  const seen = new Set<string>();
-  const matchingResources: Resource[] = [];
-  for (const match of [...directMatches, ...aliasMatches]) {
-    if (seen.has(match.id)) continue;
-    const resource = filteredById.get(match.id);
-    if (!resource) continue;
-    seen.add(match.id);
-    matchingResources.push(resource);
-    if (matchingResources.length >= limit) break;
-  }
-  return matchingResources;
+
+  return collectUniqueResources([...directMatches, ...aliasMatches], filteredById, limit);
 }

@@ -54,16 +54,14 @@ export interface RecommendationResult {
 
 // Calculate evidence status based on Catalog Contract rules
 function getEvidenceStatus(res: RecommendationResource): "high" | "medium" | "low" {
-  const hasDesc = !!(res.summary || res.cardSummary || res.detailSummary);
-  const hasDiff = !!res.difficulty;
-  const hasNote = !!res.editorNote;
-  const isFeatured = res.quality === "featured";
-  const isGithub = res.source === "GitHub";
+  const hasDesc = Boolean(res.summary || res.cardSummary || res.detailSummary);
+  const hasDiffOrNote = Boolean(res.difficulty || res.editorNote);
+  const isCuratedSource = res.quality === "featured" || res.source === "GitHub";
 
-  if (hasDesc && (hasDiff || hasNote) && (isFeatured || isGithub)) {
+  if (hasDesc && hasDiffOrNote && isCuratedSource) {
     return "high";
   }
-  if (hasDesc || hasDiff || hasNote) {
+  if (hasDesc || hasDiffOrNote) {
     return "medium";
   }
   return "low";
@@ -135,171 +133,192 @@ function explainMatch(resource: RecommendationResource, tokens: string[]): strin
   return resource.subcategory || resource.category;
 }
 
-// Client/Server shared matching engine
-export async function matchAndRecommend(all: RecommendationResource[], options: RecommendOptions): Promise<RecommendationResult> {
+interface ScoredResource {
+  resource: RecommendationResource;
+  score: number;
+}
 
-  // 1. Language filter (Strict)
-  let filtered = all;
-  if (options.language !== "all") {
-    filtered = filtered.filter((r) => r.language === options.language);
-  }
-
-  // 2. Format filter (Prefiltered)
-  let formatFiltered = filtered;
-  if (options.format !== "all") {
-    formatFiltered = filtered.filter((r) => {
-      if (options.format === "interactive") {
-        return r.type === "interactive" || r.collection === "interactive";
-      }
-      return r.type === options.format;
-    });
-  }
-
-  // 3. Difficulty filter (Prefiltered)
-  let diffFiltered = formatFiltered;
-  if (options.difficulty !== "all") {
-    diffFiltered = formatFiltered.filter((r) => r.difficulty === options.difficulty);
-  }
-
-  const goal = normalizeLearningQuery(options.goal).toLowerCase();
+function buildQueryTokens(rawGoal: string): string[] {
+  const goal = normalizeLearningQuery(rawGoal).toLowerCase();
   const aliases = getSearchAliases(goal);
+  if (aliases.length) {
+    return [goal, ...aliases];
+  }
   const words = goal.split(/[\s,，。/、]+/).filter(Boolean);
-  const queryTokens = aliases.length
-    ? [goal, ...aliases]
-    : Array.from(new Set(words.flatMap((word) => [word, ...getSearchAliases(word)])));
+  return Array.from(new Set(words.flatMap((word) => [word, ...getSearchAliases(word)])));
+}
 
-  const countScoredMatches = (list: RecommendationResource[]) => {
-    let cnt = 0;
-    for (const res of list) {
-      const title = res.title.toLowerCase();
-      const cat = res.category.toLowerCase();
-      const subcat = (res.subcategory || "").toLowerCase();
-      const tags = res.tags.map((t) => t.toLowerCase());
-      const summary = (res.summary || res.cardSummary || "").toLowerCase();
-      let hasToken = false;
-      for (const token of queryTokens) {
-        if (
-          matchesToken(cat, token) ||
-          matchesToken(subcat, token) ||
-          matchesToken(title, token) ||
-          tags.some((t) => matchesToken(t, token)) ||
-          matchesToken(summary, token)
-        ) {
-          hasToken = true;
-          break;
-        }
-      }
-      if (hasToken) cnt++;
-    }
-    return cnt;
+function matchesFormat(
+  resource: RecommendationResource,
+  format: RecommendOptions["format"],
+): boolean {
+  if (format === "all") return true;
+  if (format === "interactive") {
+    return resource.type === "interactive" || resource.collection === "interactive";
+  }
+  return resource.type === format;
+}
+
+function matchesDifficulty(
+  resource: RecommendationResource,
+  difficulty: RecommendOptions["difficulty"],
+  allowUnspecified: boolean,
+): boolean {
+  if (difficulty === "all") return true;
+  return resource.difficulty === difficulty || (allowUnspecified && resource.difficulty === undefined);
+}
+
+function normalizeResourceFields(res: RecommendationResource) {
+  return {
+    title: res.title.toLowerCase(),
+    cat: res.category.toLowerCase(),
+    subcat: (res.subcategory || "").toLowerCase(),
+    tags: res.tags.map((t) => t.toLowerCase()),
+    summary: (res.summary || res.cardSummary || "").toLowerCase(),
+  };
+}
+
+function resourceMatchesTokens(res: RecommendationResource, tokens: string[]): boolean {
+  const { title, cat, subcat, tags, summary } = normalizeResourceFields(res);
+  return tokens.some(
+    (token) =>
+      matchesToken(cat, token) ||
+      matchesToken(subcat, token) ||
+      matchesToken(title, token) ||
+      tags.some((t) => matchesToken(t, token)) ||
+      matchesToken(summary, token),
+  );
+}
+
+function countScoredMatches(list: RecommendationResource[], tokens: string[]): number {
+  let count = 0;
+  for (const res of list) {
+    if (resourceMatchesTokens(res, tokens)) count++;
+  }
+  return count;
+}
+
+function filterAndRelaxCandidates(
+  all: RecommendationResource[],
+  options: RecommendOptions,
+  queryTokens: string[],
+): { candidates: RecommendationResource[]; relaxedReason: string } {
+  const byLang = options.language === "all"
+    ? all
+    : all.filter((r) => r.language === options.language);
+  const byFormat = byLang.filter((r) => matchesFormat(r, options.format));
+  let candidates = byFormat.filter((r) => matchesDifficulty(r, options.difficulty, false));
+  const reasons: string[] = [];
+
+  if (options.difficulty !== "all" && countScoredMatches(candidates, queryTokens) < 3) {
+    candidates = byFormat.filter((r) => matchesDifficulty(r, options.difficulty, true));
+    reasons.push("符合指定难度的匹配项不足 3 项，已放宽条件，允许未标记难度的资源参与。");
+  }
+
+  if (options.format !== "all" && countScoredMatches(candidates, queryTokens) < 3) {
+    candidates = byLang.filter((r) => matchesDifficulty(r, options.difficulty, true));
+    reasons.push("符合指定类型的匹配项不足 3 项，已放宽类型条件。");
+  }
+
+  return { candidates, relaxedReason: reasons.join(" ") };
+}
+
+function scoreResource(res: RecommendationResource, tokens: string[]): number {
+  let score = 0;
+  const { title, cat, subcat, tags, summary } = normalizeResourceFields(res);
+
+  for (const token of tokens) {
+    if (matchesToken(cat, token)) score += 15;
+    if (matchesToken(subcat, token)) score += 10;
+    if (matchesToken(title, token)) score += 10;
+    if (tags.some((t) => matchesToken(t, token))) score += 5;
+    if (matchesToken(summary, token)) score += 2;
+  }
+
+  if (score <= 0) return 0;
+  if (res.quality === "featured") score += 5;
+  if (res.difficulty) score += 2;
+  return score;
+}
+
+function rankCandidates(candidates: RecommendationResource[], tokens: string[]): ScoredResource[] {
+  const scoredList: ScoredResource[] = [];
+  for (const resource of candidates) {
+    const score = scoreResource(resource, tokens);
+    if (score > 0) scoredList.push({ resource, score });
+  }
+  scoredList.sort((a, b) => b.score - a.score);
+  return scoredList;
+}
+
+function selectBalancedPicks(
+  comparedList: RecommendationResource[],
+  matched: RecommendationResource[],
+  queryTokens: string[],
+  langPref: RecommendOptions["language"],
+): RecommendationPick[] {
+  if (comparedList.length === 0) return [];
+  const picks: RecommendationPick[] = [];
+  const usedIds = new Set<string>();
+
+  const addPick = (resource: RecommendationResource | undefined, take: RecommendationPick["take"]) => {
+    if (!resource || usedIds.has(resource.id)) return;
+    usedIds.add(resource.id);
+    const alternative = matched.find((r) => r.id !== resource.id && r.category === resource.category) ?? null;
+    picks.push({
+      resourceId: resource.id,
+      title: resource.title,
+      url: resource.url,
+      type: resource.type,
+      language: resource.language,
+      category: resource.category,
+      subcategory: resource.subcategory,
+      difficulty: resource.difficulty,
+      summary: resource.cardSummary || resource.summary,
+      matchEvidence: explainMatch(resource, queryTokens),
+      take,
+      explanation: generateHeuristicExplanation(resource, alternative, langPref),
+    });
   };
 
-  let finalFiltered = diffFiltered;
-  let relaxedReason = "";
+  addPick(comparedList.find((r) => ["tutorial", "interactive", "article"].includes(r.type)), "Quick Start");
+  const inDepth = comparedList.find((r) => r.type === "book" || r.type === "course")
+    ?? comparedList.find((r) => r.type === "documentation");
+  addPick(inDepth, "Comprehensive");
+  addPick(
+    comparedList.find((r) => !usedIds.has(r.id) && (r.collection === "github" || ["app", "library", "cli"].includes(r.type))),
+    "Project-oriented",
+  );
 
-  if (options.difficulty !== "all" && countScoredMatches(finalFiltered) < 3) {
-    finalFiltered = formatFiltered.filter((r) => r.difficulty === options.difficulty || r.difficulty === undefined);
-    relaxedReason = "符合指定难度的匹配项不足 3 项，已放宽条件，允许未标记难度的资源参与。";
+  // Prefer another format among equally relevant candidates.
+  for (const resource of comparedList) {
+    if (picks.length === 3) break;
+    if (!picks.some((pick) => pick.type === resource.type)) addPick(resource, "Featured Match");
   }
-
-  if (options.format !== "all" && countScoredMatches(finalFiltered) < 3) {
-    let relaxedFormatFiltered = filtered;
-    if (options.difficulty !== "all") {
-      relaxedFormatFiltered = filtered.filter((r) => r.difficulty === options.difficulty || r.difficulty === undefined);
-    }
-    finalFiltered = relaxedFormatFiltered;
-    relaxedReason = (relaxedReason ? relaxedReason + " " : "") + "符合指定类型的匹配项不足 3 项，已放宽类型条件。";
+  for (const resource of comparedList) {
+    if (picks.length === 3) break;
+    addPick(resource, "Featured Match");
   }
+  return picks;
+}
 
-  const totalRelated = finalFiltered.length;
-
-  interface ScoredResource {
-    resource: RecommendationResource;
-    score: number;
-  }
-
-  const scoredList: ScoredResource[] = [];
-
-  for (const res of finalFiltered) {
-    let score = 0;
-    const title = res.title.toLowerCase();
-    const cat = res.category.toLowerCase();
-    const subcat = (res.subcategory || "").toLowerCase();
-    const tags = res.tags.map((t) => t.toLowerCase());
-    const summary = (res.summary || res.cardSummary || "").toLowerCase();
-
-    for (const token of queryTokens) {
-      if (matchesToken(cat, token)) score += 15;
-      if (matchesToken(subcat, token)) score += 10;
-      if (matchesToken(title, token)) score += 10;
-      if (tags.some((t) => matchesToken(t, token))) score += 5;
-      if (matchesToken(summary, token)) score += 2;
-    }
-
-    if (score > 0) {
-      // Small curate boosts
-      if (res.quality === "featured") score += 5;
-      if (res.difficulty) score += 2;
-      scoredList.push({ resource: res, score });
-    }
-  }
-
-  // Sort descending by score
-  scoredList.sort((a, b) => b.score - a.score);
+// Client/Server shared matching engine
+export async function matchAndRecommend(all: RecommendationResource[], options: RecommendOptions): Promise<RecommendationResult> {
+  const queryTokens = buildQueryTokens(options.goal);
+  const { candidates, relaxedReason } = filterAndRelaxCandidates(all, options, queryTokens);
+  const scoredList = rankCandidates(candidates, queryTokens);
 
   const matched = scoredList.map((x) => x.resource);
   // Include ties at the cutoff so catalog file order cannot crowd out another format.
   const cutoff = scoredList[7]?.score ?? 0;
   const comparedList = scoredList.filter((entry) => entry.score >= cutoff).map((entry) => entry.resource);
-
-  const picks: RecommendationPick[] = [];
-
-  if (comparedList.length > 0) {
-    const usedIds = new Set<string>();
-    function addPick(resource: RecommendationResource | undefined, take: RecommendationPick["take"]) {
-      if (!resource || usedIds.has(resource.id)) return;
-      usedIds.add(resource.id);
-      const alternative = matched.find((r) => r.id !== resource.id && r.category === resource.category) ?? null;
-      picks.push({
-        resourceId: resource.id,
-        title: resource.title,
-        url: resource.url,
-        type: resource.type,
-        language: resource.language,
-        category: resource.category,
-        subcategory: resource.subcategory,
-        difficulty: resource.difficulty,
-        summary: resource.cardSummary || resource.summary,
-        matchEvidence: explainMatch(resource, queryTokens),
-        take,
-        explanation: generateHeuristicExplanation(resource, alternative, options.language),
-      });
-    }
-
-    addPick(comparedList.find((r) => ["tutorial", "interactive", "article"].includes(r.type)), "Quick Start");
-    const inDepth = comparedList.find((r) => r.type === "book" || r.type === "course")
-      ?? comparedList.find((r) => r.type === "documentation");
-    addPick(inDepth, "Comprehensive");
-    addPick(comparedList.find((r) => !usedIds.has(r.id) &&
-      (r.collection === "github" || ["app", "library", "cli"].includes(r.type))), "Project-oriented");
-    // Prefer another format among equally relevant candidates.
-    for (const resource of comparedList) {
-      if (picks.length === 3) break;
-      if (!picks.some((pick) => pick.type === resource.type)) addPick(resource, "Featured Match");
-    }
-    for (const resource of comparedList) {
-      if (picks.length === 3) break;
-      addPick(resource, "Featured Match");
-    }
-  }
+  const picks = selectBalancedPicks(comparedList, matched, queryTokens, options.language);
 
   // Recommendation logic runs purely on client-side heuristic rules (100% offline, 0 tracking, 0 external APIs)
-  const generator: "local-rules" = "local-rules";
-
   return {
-    generator,
+    generator: "local-rules",
     funnel: {
-      totalRelated,
+      totalRelated: candidates.length,
       matched: matched.length,
       compared: comparedList.length,
       returned: picks.length,

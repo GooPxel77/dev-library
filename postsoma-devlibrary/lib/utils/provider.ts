@@ -146,63 +146,69 @@ const PROVIDER_MAP: Record<string, string> = {
   "mythbusters.js.org": "MythBusters JS",
 };
 
+const PROVIDER_KEYWORD_RULES: ReadonlyArray<readonly [string, string]> = [
+  ["docs.microsoft", "Microsoft Docs"],
+  ["learn.microsoft", "Microsoft Learn"],
+  ["microsoft", "Microsoft"],
+  ["cloud.google", "Google Cloud"],
+  ["developers.google", "Google Developers"],
+  ["google", "Google"],
+  ["aws", "AWS"],
+  ["amazon", "Amazon"],
+  ["odinproject", "The Odin Project"],
+  ["deeplearning", "DeepLearning.AI"],
+  ["mit.edu", "MIT OCW"],
+  ["stanford", "Stanford"],
+  ["freecodecamp", "freeCodeCamp"],
+  ["youtube", "YouTube"],
+  ["youtu.be", "YouTube"],
+  ["github.io", "GitHub Pages"],
+  ["githubusercontent", "GitHub"],
+  ["nvidia", "NVIDIA"],
+  ["huggingface", "Hugging Face"],
+];
+
+function formatHostSegment(raw: string): string {
+  return raw
+    .replace(/[-_]/g, " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .split(" ")
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+function matchProviderByMap(host: string): string | null {
+  for (const [key, value] of Object.entries(PROVIDER_MAP)) {
+    if (host === key || host.endsWith("." + key) || key.endsWith(host)) {
+      return value;
+    }
+  }
+  return null;
+}
+
+function matchProviderByKeyword(host: string): string | null {
+  for (const [keyword, label] of PROVIDER_KEYWORD_RULES) {
+    if (host.includes(keyword)) return label;
+  }
+  return null;
+}
+
 export function getProviderLabel(url: string): string {
   try {
-    const urlObj = new URL(url);
-    const host = urlObj.hostname.toLowerCase().replace("www.", "");
-    
-    // 1. Exact or partial match from PROVIDER_MAP
-    for (const [key, value] of Object.entries(PROVIDER_MAP)) {
-      if (host === key || host.endsWith("." + key) || key.endsWith(host)) {
-        return value;
-      }
+    const host = new URL(url).hostname.toLowerCase().replace("www.", "");
+    const mapped = matchProviderByMap(host);
+    if (mapped) return mapped;
+
+    if (host.endsWith(".js.org")) {
+      return formatHostSegment(host.slice(0, -7));
     }
 
-    // 1.5 Dynamic parser for generic js.org subdomains
-    if (host.endsWith(".js.org")) {
-      const sub = host.slice(0, -7);
-      return sub
-        .replace(/[-_]/g, " ")
-        .replace(/([a-z])([A-Z])/g, "$1 $2")
-        .split(" ")
-        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-        .join(" ");
-    }
-    
-    // 2. Extra domain / subdomain keyword rules (order matters — specific before generic)
-    if (host.includes("docs.microsoft")) return "Microsoft Docs";
-    if (host.includes("learn.microsoft")) return "Microsoft Learn";
-    if (host.includes("microsoft")) return "Microsoft";
-    if (host.includes("cloud.google")) return "Google Cloud";
-    if (host.includes("developers.google")) return "Google Developers";
-    if (host.includes("google")) return "Google";
-    if (host === "aws.amazon.com" || host.includes("aws")) return "AWS";
-    if (host.includes("amazon")) return "Amazon";
-    if (host.includes("odinproject")) return "The Odin Project";
-    if (host.includes("deeplearning")) return "DeepLearning.AI";
-    if (host.includes("mit.edu")) return "MIT OCW";
-    if (host.includes("stanford")) return "Stanford";
-    if (host.includes("freecodecamp")) return "freeCodeCamp";
-    if (host.includes("youtube") || host === "youtu.be") return "YouTube";
-    if (host.includes("github.io")) return "GitHub Pages";
-    if (host.includes("githubusercontent")) return "GitHub";
-    if (host.includes("nvidia")) return "NVIDIA";
-    if (host.includes("huggingface")) return "Hugging Face";
-    
-    // 3. Fallback: extract domain name and format beautifully with spaces and casing
+    const keywordMatch = matchProviderByKeyword(host);
+    if (keywordMatch) return keywordMatch;
+
     const parts = host.split(".");
-    let mainPart = parts[parts.length - 2] || parts[0];
-    if (!mainPart) return "Outbound";
-    
-    // Camelcase splitting and hyphen cleanup
-    mainPart = mainPart
-      .replace(/[-_]/g, " ")
-      .replace(/([a-z])([A-Z])/g, "$1 $2");
-      
-    return mainPart
-      .split(" ")
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-      .join(" ");
+    const mainPart = parts[parts.length - 2] || parts[0];
+    return mainPart ? formatHostSegment(mainPart) : "Outbound";
   } catch {
     return "Outbound";
   }

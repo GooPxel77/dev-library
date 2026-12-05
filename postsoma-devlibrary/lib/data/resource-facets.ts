@@ -254,7 +254,3 @@ export function humanizeId(value: string): string {
     })
     .join(" ");
 }
-
-export function getResourceTypeLabel(type: ResourceType): string {
-  return RESOURCE_TYPE_LABELS[type] ?? humanizeId(type);
-}

@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import mascotConfig from "@/mascot.config";
 import { MascotEngine, type MascotSignal, type MascotSnapshot } from "@/components/mascot/engine";
 
@@ -16,114 +16,42 @@ function isEditing(target: Element | null) {
   return Boolean(target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])"));
 }
 
-export default function DevLibraryMascot() {
-  const [snapshot, setSnapshot] = useState<MascotSnapshot>(initialSnapshot);
-  const pendingRef = useRef<MascotSignal[]>([]);
-  const dockRef = useRef<HTMLElement>(null);
-  const [renderPaused, setRenderPaused] = useState(false);
-  const buttonRef = useRef<HTMLButtonElement>(null);
+interface PointerSample {
+  x: number;
+  y: number;
+  at: number;
+}
 
-  useEffect(() => {
-    let storage: Storage | null = null;
-    try { storage = window.localStorage; } catch { /* Storage is optional. */ }
-    const engine = new MascotEngine(storage, Date.now());
-    setSnapshot(engine.snapshot());
-    engine.consumeChanged();
-    const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let lastScrollY = window.scrollY;
-    let lastPointer = { x: 0, y: 0, at: 0 };
-    let lastActivityAt = 0;
-    let lastPointerSampleAt = 0;
+function isSameSnapshotView(a: MascotSnapshot, b: MascotSnapshot): boolean {
+  return (
+    a.mode === b.mode &&
+    a.behavior === b.behavior &&
+    a.xPercent === b.xPercent &&
+    a.transitionMs === b.transitionMs &&
+    a.actionMs === b.actionMs
+  );
+}
 
-    let interval: number | undefined;
-    let intersecting = true;
-    let canSensePointer = true;
-    const step = () => {
-      engine.tick(Date.now(), pendingRef.current.splice(0), motionQuery.matches);
-      if (engine.consumeChanged()) {
-        const next = engine.snapshot();
-        canSensePointer = !["guarded", "shy_hide", "shy_wait"].includes(next.mode);
-        setSnapshot(previous => previous.mode === next.mode && previous.behavior === next.behavior &&
-          previous.xPercent === next.xPercent && previous.transitionMs === next.transitionMs &&
-          previous.actionMs === next.actionMs ? previous : next);
-      }
-    };
-    const onVisibility = () => {
-      setRenderPaused(document.hidden || !intersecting);
-      pendingRef.current.push({ type: "document_hidden", value: document.hidden });
-      step();
-      if (interval !== undefined) window.clearInterval(interval);
-      interval = document.hidden ? undefined : window.setInterval(step, mascotConfig.scheduler.tickMs);
-    };
-    const observer = new IntersectionObserver(([entry]) => {
-      intersecting = entry.isIntersecting;
-      setRenderPaused(document.hidden || !intersecting);
-    });
-    if (dockRef.current) observer.observe(dockRef.current);
-    const onFullscreen = () => pendingRef.current.push({ type: "fullscreen", value: Boolean(document.fullscreenElement) });
-    const onFocusIn = (event: FocusEvent) => pendingRef.current.push({ type: "busy", value: isEditing(event.target as Element) });
-    const onFocusOut = (event: FocusEvent) => {
-      if (isEditing(event.target as Element) && !isEditing(event.relatedTarget as Element))
-        pendingRef.current.push({ type: "busy", value: false });
-    };
-    const onScroll = () => {
-      if (document.hidden) return;
-      const next = window.scrollY;
-      if (Math.abs(next - lastScrollY) >= mascotConfig.scheduler.scrollThresholdPx) {
-        pendingRef.current.push({ type: "scroll" });
-        lastScrollY = next;
-      }
-    };
-    const onPointerMove = (event: globalThis.PointerEvent) => {
-      const now = Date.now();
-      if (document.hidden || !intersecting || !canSensePointer || now - lastPointerSampleAt < mascotConfig.scheduler.tickMs) return;
-      lastPointerSampleAt = now;
-      const current = { x: event.clientX, y: event.clientY, at: Date.now() };
-      if (current.at - lastActivityAt >= 1_000) {
-        pendingRef.current.push({ type: "pointer_activity", near: false });
-        lastActivityAt = current.at;
-      }
-      const elapsed = current.at - lastPointer.at;
-      if (lastPointer.at && elapsed > 0) {
-        const speed = Math.hypot(current.x - lastPointer.x, current.y - lastPointer.y) / elapsed * 1000;
-        const box = speed >= mascotConfig.scheduler.rapidPointerSpeedPxPerSecond
-          ? buttonRef.current?.getBoundingClientRect() : undefined;
-        const distance = box ? Math.hypot(current.x - (box.left + box.width / 2),
-          current.y - (box.top + box.height / 2)) : Infinity;
-        if (speed >= mascotConfig.scheduler.rapidPointerSpeedPxPerSecond &&
-          distance < mascotConfig.scheduler.nearbyRadiusPx) pendingRef.current.push({ type: "nearby" });
-      }
-      lastPointer = current;
-    };
+function isRapidNearbyPointer(
+  current: PointerSample,
+  lastPointer: PointerSample,
+  buttonEl: HTMLButtonElement | null,
+): boolean {
+  const elapsed = current.at - lastPointer.at;
+  if (!lastPointer.at || elapsed <= 0) return false;
+  const speed = (Math.hypot(current.x - lastPointer.x, current.y - lastPointer.y) / elapsed) * 1000;
+  if (speed < mascotConfig.scheduler.rapidPointerSpeedPxPerSecond) return false;
+  const box = buttonEl?.getBoundingClientRect();
+  if (!box) return false;
+  const distance = Math.hypot(
+    current.x - (box.left + box.width / 2),
+    current.y - (box.top + box.height / 2),
+  );
+  return distance < mascotConfig.scheduler.nearbyRadiusPx;
+}
 
-    document.addEventListener("visibilitychange", onVisibility);
-    document.addEventListener("fullscreenchange", onFullscreen);
-    document.addEventListener("focusin", onFocusIn);
-    document.addEventListener("focusout", onFocusOut);
-    window.addEventListener("scroll", onScroll, { passive: true });
-    window.addEventListener("pointermove", onPointerMove, { passive: true });
-    onVisibility(); onFullscreen();
-    pendingRef.current.push({ type: "busy", value: isEditing(document.activeElement) });
-
-    return () => {
-      if (interval !== undefined) window.clearInterval(interval);
-      observer.disconnect();
-      document.removeEventListener("visibilitychange", onVisibility);
-      document.removeEventListener("fullscreenchange", onFullscreen);
-      document.removeEventListener("focusin", onFocusIn);
-      document.removeEventListener("focusout", onFocusOut);
-      window.removeEventListener("scroll", onScroll);
-      window.removeEventListener("pointermove", onPointerMove);
-      pendingRef.current = [];
-    };
-  }, []);
-
-  const anchorX = () => {
-    const box = buttonRef.current?.getBoundingClientRect();
-    return box ? (box.left + box.width / 2) / window.innerWidth * 100 : snapshot.xPercent;
-  };
-  const enqueue = (signal: MascotSignal) => pendingRef.current.push(signal);
-  const style = {
+function buildMascotDockStyle(snapshot: MascotSnapshot): CSSProperties {
+  return {
     left: "50%",
     "--dl-x": `${snapshot.xPercent - 50}vw`,
     "--dl-transition-ms": `${snapshot.transitionMs}ms`,
@@ -141,6 +69,128 @@ export default function DevLibraryMascot() {
     "--dl-desktop-hidden": `${mascotConfig.motion.hiddenOffsetPercent.desktop}%`,
     "--dl-compact-hidden": `${mascotConfig.motion.hiddenOffsetPercent.compactMobile}%`,
   } as CSSProperties;
+}
+
+function readOptionalStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function useMascotRuntime(
+  dockRef: RefObject<HTMLElement | null>,
+  buttonRef: RefObject<HTMLButtonElement | null>,
+) {
+  const [snapshot, setSnapshot] = useState<MascotSnapshot>(initialSnapshot);
+  const [renderPaused, setRenderPaused] = useState(false);
+  const pendingRef = useRef<MascotSignal[]>([]);
+
+  useEffect(() => {
+    const engine = new MascotEngine(readOptionalStorage(), Date.now());
+    setSnapshot(engine.snapshot());
+    engine.consumeChanged();
+
+    const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let lastScrollY = window.scrollY;
+    let lastPointer: PointerSample = { x: 0, y: 0, at: 0 };
+    let lastActivityAt = 0;
+    let lastPointerSampleAt = 0;
+    let interval: number | undefined;
+    let intersecting = true;
+    let canSensePointer = true;
+
+    const step = () => {
+      engine.tick(Date.now(), pendingRef.current.splice(0), motionQuery.matches);
+      if (!engine.consumeChanged()) return;
+      const next = engine.snapshot();
+      canSensePointer = !["guarded", "shy_hide", "shy_wait"].includes(next.mode);
+      setSnapshot((previous) => (isSameSnapshotView(previous, next) ? previous : next));
+    };
+
+    const onVisibility = () => {
+      setRenderPaused(document.hidden || !intersecting);
+      pendingRef.current.push({ type: "document_hidden", value: document.hidden });
+      step();
+      if (interval !== undefined) window.clearInterval(interval);
+      interval = document.hidden ? undefined : window.setInterval(step, mascotConfig.scheduler.tickMs);
+    };
+
+    const observer = new IntersectionObserver(([entry]) => {
+      intersecting = entry.isIntersecting;
+      setRenderPaused(document.hidden || !intersecting);
+    });
+    if (dockRef.current) observer.observe(dockRef.current);
+
+    const onFullscreen = () => pendingRef.current.push({ type: "fullscreen", value: Boolean(document.fullscreenElement) });
+    const onFocusIn = (event: FocusEvent) => pendingRef.current.push({ type: "busy", value: isEditing(event.target as Element) });
+    const onFocusOut = (event: FocusEvent) => {
+      if (isEditing(event.target as Element) && !isEditing(event.relatedTarget as Element)) {
+        pendingRef.current.push({ type: "busy", value: false });
+      }
+    };
+    const onScroll = () => {
+      if (document.hidden) return;
+      const next = window.scrollY;
+      if (Math.abs(next - lastScrollY) >= mascotConfig.scheduler.scrollThresholdPx) {
+        pendingRef.current.push({ type: "scroll" });
+        lastScrollY = next;
+      }
+    };
+    const onPointerMove = (event: globalThis.PointerEvent) => {
+      const now = Date.now();
+      if (document.hidden || !intersecting || !canSensePointer) return;
+      if (now - lastPointerSampleAt < mascotConfig.scheduler.tickMs) return;
+      lastPointerSampleAt = now;
+      const current: PointerSample = { x: event.clientX, y: event.clientY, at: Date.now() };
+      if (current.at - lastActivityAt >= 1_000) {
+        pendingRef.current.push({ type: "pointer_activity", near: false });
+        lastActivityAt = current.at;
+      }
+      if (isRapidNearbyPointer(current, lastPointer, buttonRef.current)) {
+        pendingRef.current.push({ type: "nearby" });
+      }
+      lastPointer = current;
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("fullscreenchange", onFullscreen);
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("focusout", onFocusOut);
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    onVisibility();
+    onFullscreen();
+    pendingRef.current.push({ type: "busy", value: isEditing(document.activeElement) });
+
+    return () => {
+      if (interval !== undefined) window.clearInterval(interval);
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("fullscreenchange", onFullscreen);
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("focusout", onFocusOut);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("pointermove", onPointerMove);
+      pendingRef.current = [];
+    };
+  }, [buttonRef, dockRef]);
+
+  const enqueue = (signal: MascotSignal) => pendingRef.current.push(signal);
+  return { snapshot, renderPaused, enqueue };
+}
+
+export default function DevLibraryMascot() {
+  const dockRef = useRef<HTMLElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const { snapshot, renderPaused, enqueue } = useMascotRuntime(dockRef, buttonRef);
+
+  const anchorX = () => {
+    const box = buttonRef.current?.getBoundingClientRect();
+    return box ? (box.left + box.width / 2) / window.innerWidth * 100 : snapshot.xPercent;
+  };
+  const style = buildMascotDockStyle(snapshot);
 
   return (
     <aside ref={dockRef} data-render-paused={renderPaused || snapshot.mode === "guarded" || snapshot.mode === "shy_wait"} className="dl-mascot-dock" aria-label="DevLibrary mascot" data-mode={snapshot.mode}

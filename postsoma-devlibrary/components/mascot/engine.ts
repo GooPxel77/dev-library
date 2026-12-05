@@ -113,6 +113,20 @@ export class MascotEngine {
     for (const signal of signals) this.handle(signal, now, reducedMotion);
     this.flushTaps(now, reducedMotion);
 
+    if (this.syncGuardedState(now)) return;
+
+    this.advanceDrives(now, this.view.mode === "sleep");
+
+    if (this.advanceShyState(now, reducedMotion)) return;
+
+    this.updateCompanionAndSleep(now);
+
+    if (reducedMotion || this.priority > mascotConfig.priorities.autonomous || this.view.mode === "sleep") return;
+
+    this.advanceAutonomous(now);
+  }
+
+  private syncGuardedState(now: number): boolean {
     const guarded = this.hidden || this.busy || this.fullscreen;
     if (guarded) {
       if (this.view.mode !== "guarded") {
@@ -122,56 +136,67 @@ export class MascotEngine {
         this.tapCount = 0;
         this.dirty = true;
       }
-      return;
+      return true;
     }
     if (this.view.mode === "guarded") {
       this.returnToRest(now, 1_500);
-      return;
+      return true;
     }
+    return false;
+  }
 
-    this.advanceDrives(now, this.view.mode === "sleep");
-
-    if (this.view.mode === "shy" && now >= this.phaseUntil) {
-      this.view.mode = "shy_hide";
-      this.view.behavior = null;
-      this.view.transitionMs = reducedMotion ? 1 : mascotConfig.scheduler.shyHideMs;
-      this.phaseUntil = now + this.view.transitionMs;
-      this.dirty = true;
-      return;
+  private advanceShyState(now: number, reducedMotion: boolean): boolean {
+    if (this.view.mode === "shy") {
+      if (now >= this.phaseUntil) {
+        this.view.mode = "shy_hide";
+        this.view.behavior = null;
+        this.view.transitionMs = reducedMotion ? 1 : mascotConfig.scheduler.shyHideMs;
+        this.phaseUntil = now + this.view.transitionMs;
+        this.dirty = true;
+      }
+      return true;
     }
-    if (this.view.mode === "shy") return;
     if (this.view.mode === "shy_hide") {
       if (now >= this.phaseUntil) this.enterShyWait(now);
-      return;
+      return true;
     }
     if (this.view.mode === "shy_wait") {
       if (now >= this.phaseUntil) {
         this.quietUntil = now + mascotConfig.scheduler.shyQuietMs;
         this.returnToRest(now, 6_000);
       }
-      return;
+      return true;
     }
+    return false;
+  }
 
+  private updateCompanionAndSleep(now: number) {
     if (this.priority > mascotConfig.priorities.autonomous && now >= this.actionUntil) {
       this.finishInterrupt(now);
     }
 
-    if (this.view.mode === "companion" && now >= this.companionUntil &&
-      this.priority === mascotConfig.priorities.autonomous) {
+    if (
+      this.view.mode === "companion" &&
+      now >= this.companionUntil &&
+      this.priority === mascotConfig.priorities.autonomous
+    ) {
       this.returnToRest(now, 1_500);
     }
 
-    if (now - this.lastActivityAt >= mascotConfig.scheduler.sleepAfterMs &&
-      this.priority === mascotConfig.priorities.autonomous && this.view.mode !== "sleep") {
+    if (
+      now - this.lastActivityAt >= mascotConfig.scheduler.sleepAfterMs &&
+      this.priority === mascotConfig.priorities.autonomous &&
+      this.view.mode !== "sleep"
+    ) {
       this.cancelAction();
       this.view.mode = "sleep";
       this.view.transitionMs = 800;
       this.nextActionAt = Number.POSITIVE_INFINITY;
       this.dirty = true;
     }
+  }
 
-    if (reducedMotion || this.priority > mascotConfig.priorities.autonomous || this.view.mode === "sleep") return;
-
+  private advanceAutonomous(now: number) {
     if (this.view.behavior && now >= this.actionUntil) {
       this.view.behavior = null;
       if (this.view.mode === "peek") this.view.mode = "rest";
@@ -179,30 +204,17 @@ export class MascotEngine {
       this.nextActionAt = now + this.nextGap();
       this.dirty = true;
     }
-    if (!this.view.behavior && now >= this.nextActionAt) this.startAutonomous(now);
+    if (!this.view.behavior && now >= this.nextActionAt) {
+      this.startAutonomous(now);
+    }
   }
 
   private handle(signal: MascotSignal, now: number, reducedMotion: boolean) {
-    if (signal.type === "document_hidden") { this.hidden = signal.value; return; }
-    if (signal.type === "busy") { this.busy = signal.value; return; }
-    if (signal.type === "fullscreen") { this.fullscreen = signal.value; return; }
-    if (signal.type === "transition_end") {
-      if (this.view.mode === "shy_hide") this.enterShyWait(now);
-      return;
-    }
+    if (this.handleVisibilityOrControlSignal(signal, now)) return;
     if (this.hidden || this.busy || this.fullscreen || this.view.mode === "guarded") return;
+
     if (signal.type === "tap") {
-      this.lastActivityAt = now;
-      this.flushTaps(signal.at, reducedMotion);
-      this.tapCount += 1;
-      this.tapDueAt = signal.at + mascotConfig.scheduler.tapWindowMs;
-      this.tapAnchorX = signal.anchorX;
-      if (this.tapCount >= 3) {
-        this.tapCount = 0;
-        this.tapDueAt = Number.POSITIVE_INFINITY;
-        this.tapAnchorX = null;
-        this.directAction("triple", now, signal.anchorX, reducedMotion);
-      }
+      this.handleTapSignal(signal, now, reducedMotion);
       return;
     }
     if (signal.type === "pointer_activity") {
@@ -211,25 +223,86 @@ export class MascotEngine {
       return;
     }
     if (signal.type === "hover") {
-      this.lastActivityAt = now;
-      this.view.drives.affection = clamp(this.view.drives.affection + mascotConfig.drives.hoverAffection, 0, 100);
-      if (now < this.quietUntil || this.isShy()) return;
-      this.freezeAt(signal.anchorX);
-      this.startInterrupt("hover_wiggle", "peek", mascotConfig.priorities.direct,
-        mascotConfig.scheduler.hoverMs, now, reducedMotion);
+      this.handleHoverSignal(signal, now, reducedMotion);
       return;
     }
+    this.handleEnvironmentSignal(signal, now, reducedMotion);
+  }
+
+  private handleVisibilityOrControlSignal(signal: MascotSignal, now: number): boolean {
+    if (signal.type === "document_hidden") { this.hidden = signal.value; return true; }
+    if (signal.type === "busy") { this.busy = signal.value; return true; }
+    if (signal.type === "fullscreen") { this.fullscreen = signal.value; return true; }
+    if (signal.type === "transition_end") {
+      if (this.view.mode === "shy_hide") this.enterShyWait(now);
+      return true;
+    }
+    return false;
+  }
+
+  private handleTapSignal(
+    signal: Extract<MascotSignal, { type: "tap" }>,
+    now: number,
+    reducedMotion: boolean,
+  ) {
+    this.lastActivityAt = now;
+    this.flushTaps(signal.at, reducedMotion);
+    this.tapCount += 1;
+    this.tapDueAt = signal.at + mascotConfig.scheduler.tapWindowMs;
+    this.tapAnchorX = signal.anchorX;
+    if (this.tapCount >= 3) {
+      this.tapCount = 0;
+      this.tapDueAt = Number.POSITIVE_INFINITY;
+      this.tapAnchorX = null;
+      this.directAction("triple", now, signal.anchorX, reducedMotion);
+    }
+  }
+
+  private handleHoverSignal(
+    signal: Extract<MascotSignal, { type: "hover" }>,
+    now: number,
+    reducedMotion: boolean,
+  ) {
+    this.lastActivityAt = now;
+    this.view.drives.affection = clamp(
+      this.view.drives.affection + mascotConfig.drives.hoverAffection,
+      0,
+      100,
+    );
+    if (now < this.quietUntil || this.isShy()) return;
+    this.freezeAt(signal.anchorX);
+    this.startInterrupt(
+      "hover_wiggle",
+      "peek",
+      mascotConfig.priorities.direct,
+      mascotConfig.scheduler.hoverMs,
+      now,
+      reducedMotion,
+    );
+  }
+
+  private handleEnvironmentSignal(signal: MascotSignal, now: number, reducedMotion: boolean) {
     if (signal.type === "scroll") this.lastActivityAt = now;
     if (signal.type === "nearby") {
-      this.view.drives.curiosity = clamp(this.view.drives.curiosity + mascotConfig.drives.nearbyCuriosity, 0, 100);
+      this.view.drives.curiosity = clamp(
+        this.view.drives.curiosity + mascotConfig.drives.nearbyCuriosity,
+        0,
+        100,
+      );
     }
     if (now < this.quietUntil || this.isShy() || this.priority > mascotConfig.priorities.environment || reducedMotion) return;
     if (now - this.lastAlertAt < mascotConfig.scheduler.minimumAlertGapMs) return;
     if (signal.type === "nearby" && this.random() >= 0.45) return;
     if (signal.type === "scroll" || signal.type === "nearby" || signal.type === "theme") {
       this.lastAlertAt = now;
-      this.startInterrupt("peek_curious", "alert", mascotConfig.priorities.environment,
-        mascotConfig.scheduler.alertMs, now, reducedMotion);
+      this.startInterrupt(
+        "peek_curious",
+        "alert",
+        mascotConfig.priorities.environment,
+        mascotConfig.scheduler.alertMs,
+        now,
+        reducedMotion,
+      );
     }
   }
 

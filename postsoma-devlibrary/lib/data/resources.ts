@@ -220,16 +220,6 @@ export async function getManifest() {
   }
 }
 
-export async function getToc() {
-  try {
-    const filePath = path.join(process.cwd(), "public", "data", "toc.json");
-    const fileContents = await fs.readFile(filePath, "utf8");
-    return JSON.parse(fileContents) as Record<string, any>; // Record<string, ResourceTocNode[]>
-  } catch {
-    return {};
-  }
-}
-
 export async function getCollections() {
   try {
     const filePath = path.join(process.cwd(), "public", "data", "collections.json");

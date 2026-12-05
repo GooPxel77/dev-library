@@ -22,6 +22,57 @@ function isStringArray(value: unknown): value is string[] {
   );
 }
 
+function validateCurationRecord(
+  record: GitHubFavoriteCuration,
+  index: number,
+  favoriteIds: Set<string>,
+  errors: string[],
+) {
+  const prefix = `records[${index}]`;
+  if (!record || typeof record !== "object") {
+    errors.push(`${prefix} must be an object`);
+    return;
+  }
+
+  if (!isNonEmptyString(record.favoriteId)) {
+    errors.push(`${prefix}.favoriteId is required`);
+  } else if (favoriteIds.has(record.favoriteId)) {
+    errors.push(`${prefix}.favoriteId duplicates ${record.favoriteId}`);
+  } else {
+    favoriteIds.add(record.favoriteId);
+  }
+
+  if (!BELONGS_TO_VALUES.has(record.belongsTo)) {
+    errors.push(`${prefix}.belongsTo is invalid`);
+  }
+
+  const hasIdsArray = isStringArray(record.relatedLearningResourceIds);
+  if (!hasIdsArray) {
+    errors.push(`${prefix}.relatedLearningResourceIds must contain non-empty strings`);
+  } else if (new Set(record.relatedLearningResourceIds).size !== record.relatedLearningResourceIds.length) {
+    errors.push(`${prefix}.relatedLearningResourceIds contains duplicates`);
+  }
+
+  if (record.relationNote !== undefined && !isNonEmptyString(record.relationNote)) {
+    errors.push(`${prefix}.relationNote must be a non-empty string`);
+  }
+  if (record.boundaryReason !== undefined && !isNonEmptyString(record.boundaryReason)) {
+    errors.push(`${prefix}.boundaryReason must be a non-empty string`);
+  }
+
+  const hasLinkedIds =
+    Array.isArray(record.relatedLearningResourceIds) && record.relatedLearningResourceIds.length > 0;
+  if (hasLinkedIds && !isNonEmptyString(record.relationNote)) {
+    errors.push(`${prefix}.relationNote is required when learning resources are linked`);
+  }
+  if (record.belongsTo === "agent-skills-hub" && hasLinkedIds) {
+    errors.push(`${prefix} cannot link DevLibrary learning resources when routed to Agent Skills Hub`);
+  }
+  if (record.belongsTo === "agent-skills-hub" && !isNonEmptyString(record.boundaryReason)) {
+    errors.push(`${prefix}.boundaryReason is required for Agent Skills Hub routing`);
+  }
+}
+
 export function validateGitHubFavoriteCurationCollection(
   value: unknown,
 ): string[] {
@@ -50,76 +101,9 @@ export function validateGitHubFavoriteCurationCollection(
   }
 
   const favoriteIds = new Set<string>();
-  collection.records.forEach((record, index) => {
-    const prefix = `records[${index}]`;
-    if (!record || typeof record !== "object") {
-      errors.push(`${prefix} must be an object`);
-      return;
-    }
-
-    if (!isNonEmptyString(record.favoriteId)) {
-      errors.push(`${prefix}.favoriteId is required`);
-    } else if (favoriteIds.has(record.favoriteId)) {
-      errors.push(`${prefix}.favoriteId duplicates ${record.favoriteId}`);
-    } else {
-      favoriteIds.add(record.favoriteId);
-    }
-
-    if (!BELONGS_TO_VALUES.has(record.belongsTo)) {
-      errors.push(`${prefix}.belongsTo is invalid`);
-    }
-    if (!isStringArray(record.relatedLearningResourceIds)) {
-      errors.push(
-        `${prefix}.relatedLearningResourceIds must contain non-empty strings`,
-      );
-    } else if (
-      new Set(record.relatedLearningResourceIds).size !==
-      record.relatedLearningResourceIds.length
-    ) {
-      errors.push(
-        `${prefix}.relatedLearningResourceIds contains duplicates`,
-      );
-    }
-
-    if (
-      record.relationNote !== undefined &&
-      !isNonEmptyString(record.relationNote)
-    ) {
-      errors.push(`${prefix}.relationNote must be a non-empty string`);
-    }
-    if (
-      record.boundaryReason !== undefined &&
-      !isNonEmptyString(record.boundaryReason)
-    ) {
-      errors.push(`${prefix}.boundaryReason must be a non-empty string`);
-    }
-    if (
-      Array.isArray(record.relatedLearningResourceIds) &&
-      record.relatedLearningResourceIds.length > 0 &&
-      !isNonEmptyString(record.relationNote)
-    ) {
-      errors.push(
-        `${prefix}.relationNote is required when learning resources are linked`,
-      );
-    }
-    if (
-      record.belongsTo === "agent-skills-hub" &&
-      Array.isArray(record.relatedLearningResourceIds) &&
-      record.relatedLearningResourceIds.length > 0
-    ) {
-      errors.push(
-        `${prefix} cannot link DevLibrary learning resources when routed to Agent Skills Hub`,
-      );
-    }
-    if (
-      record.belongsTo === "agent-skills-hub" &&
-      !isNonEmptyString(record.boundaryReason)
-    ) {
-      errors.push(
-        `${prefix}.boundaryReason is required for Agent Skills Hub routing`,
-      );
-    }
-  });
+  collection.records.forEach((record, index) =>
+    validateCurationRecord(record, index, favoriteIds, errors),
+  );
 
   return errors;
 }
@@ -181,6 +165,43 @@ export interface GitHubCurationAudit {
   linkedLearningResourceCount: number;
 }
 
+function auditSingleCurationRecord(
+  record: GitHubFavoriteCuration,
+  favoritesById: Map<string, GitHubFavorite>,
+  resourcesById: Map<string, Resource>,
+  allowMissingFromResources: boolean,
+  linkedLearningResourceIds: Set<string>,
+  errors: string[],
+): boolean {
+  const favorite = favoritesById.get(record.favoriteId);
+  if (!favorite) {
+    errors.push(`Curation references missing GitHub favorite ${record.favoriteId}`);
+    return false;
+  }
+
+  const favoriteResource = resourcesById.get(record.favoriteId);
+  if (!favoriteResource && !allowMissingFromResources) {
+    errors.push(`Curation favorite ${favorite.title} is missing from compiled resources`);
+  } else if (favoriteResource && favoriteResource.collection !== "github") {
+    errors.push(`Curation favorite ${favorite.title} does not resolve to the GitHub collection`);
+  }
+
+  for (const resourceId of record.relatedLearningResourceIds) {
+    const resource = resourcesById.get(resourceId);
+    if (!resource) {
+      errors.push(`${favorite.title} references missing learning resource ${resourceId}`);
+      continue;
+    }
+    if (resource.collection !== "books" && resource.collection !== "courses") {
+      errors.push(`${favorite.title} links ${resource.title}, which is not a book or course`);
+      continue;
+    }
+    linkedLearningResourceIds.add(resourceId);
+  }
+
+  return record.relatedLearningResourceIds.length > 0;
+}
+
 export function auditGitHubFavoriteCuration(options: {
   collection: GitHubFavoriteCurationCollection;
   favorites: GitHubFavorite[];
@@ -203,52 +224,15 @@ export function auditGitHubFavoriteCuration(options: {
   let linkedFavoriteCount = 0;
 
   for (const record of options.collection.records) {
-    const favorite = favoritesById.get(record.favoriteId);
-    if (!favorite) {
-      errors.push(
-        `Curation references missing GitHub favorite ${record.favoriteId}`,
-      );
-      continue;
-    }
-    const favoriteResource = resourcesById.get(record.favoriteId);
-    if (
-      !favoriteResource &&
-      !options.allowCanonicalFavoritesMissingFromResources
-    ) {
-      errors.push(
-        `Curation favorite ${favorite.title} is missing from compiled resources`,
-      );
-    } else if (
-      favoriteResource &&
-      favoriteResource.collection !== "github"
-    ) {
-      errors.push(
-        `Curation favorite ${favorite.title} does not resolve to the GitHub collection`,
-      );
-    }
-
-    if (record.relatedLearningResourceIds.length > 0) {
-      linkedFavoriteCount += 1;
-    }
-    for (const resourceId of record.relatedLearningResourceIds) {
-      const resource = resourcesById.get(resourceId);
-      if (!resource) {
-        errors.push(
-          `${favorite.title} references missing learning resource ${resourceId}`,
-        );
-        continue;
-      }
-      if (
-        resource.collection !== "books" &&
-        resource.collection !== "courses"
-      ) {
-        errors.push(
-          `${favorite.title} links ${resource.title}, which is not a book or course`,
-        );
-        continue;
-      }
-      linkedLearningResourceIds.add(resourceId);
-    }
+    const isLinked = auditSingleCurationRecord(
+      record,
+      favoritesById,
+      resourcesById,
+      Boolean(options.allowCanonicalFavoritesMissingFromResources),
+      linkedLearningResourceIds,
+      errors,
+    );
+    if (isLinked) linkedFavoriteCount += 1;
   }
 
   const routedToAgentSkillsHub = options.collection.records
