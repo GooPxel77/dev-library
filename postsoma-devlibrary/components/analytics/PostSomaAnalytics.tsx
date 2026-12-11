@@ -62,13 +62,14 @@ function AnalyticsTracker() {
       document.head.appendChild(gtagScript);
 
       window.dataLayer = window.dataLayer || [];
-      const gtag = function (...args: unknown[]) {
-        window.dataLayer?.push(args);
+      const gtag = function gtag() {
+        // eslint-disable-next-line prefer-rest-params
+        window.dataLayer?.push(arguments);
       };
       (window as any).gtag = (window as any).gtag || gtag;
 
-      (window as any).gtag("js", new Date());
       (window as any).gtag("set", "linker", { domains: CROSS_DOMAIN_LIST });
+      (window as any).gtag("js", new Date());
       (window as any).gtag("set", {
         project_name: GA_PROJECT_NAME,
         cognitive_layer: GA_COGNITIVE_LAYER,
@@ -87,6 +88,18 @@ function AnalyticsTracker() {
           project_name: GA_PROJECT_NAME,
           cognitive_layer: GA_COGNITIVE_LAYER,
           send_page_view: false,
+        });
+      }
+
+      // Wait for GA4 to read the incoming linker before cleaning the address bar.
+      const incomingLinker = new URLSearchParams(window.location.search).get("_gl");
+      if (incomingLinker !== null) {
+        const replaceState = window.history.replaceState.bind(window.history);
+        (window as any).gtag("get", primaryGaId, "client_id", (clientId: unknown) => {
+          const url = new URL(window.location.href);
+          if (!clientId || url.searchParams.get("_gl") !== incomingLinker) return;
+          url.searchParams.delete("_gl");
+          replaceState(window.history.state, "", url);
         });
       }
 
@@ -112,7 +125,9 @@ function AnalyticsTracker() {
     if (isLocalHostname(window.location.hostname)) return;
     if (!initializedRef.current || typeof (window as any).gtag !== "function") return;
 
-    const queryString = searchParams?.toString();
+    const query = new URLSearchParams(searchParams?.toString());
+    query.delete("_gl");
+    const queryString = query.toString();
     const fullPath = queryString ? `${pathname}?${queryString}` : pathname;
     if (lastTrackedPathRef.current === fullPath) return;
     lastTrackedPathRef.current = fullPath;
